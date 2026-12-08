@@ -59,6 +59,8 @@ public actor RetainzaClient {
     private var inAppHandler: (@Sendable (InAppMessage) -> Void)?
     private var selfHandledHandler: (@Sendable (SelfHandledInApp) -> Void)?
     private var pollTask: Task<Void, Never>?
+    private var pollUserId: String?
+    private var appOpenSent = false
 
     /// Where the user is, and where messages must not appear. See
     /// `setCurrentScreen` / `setBlockedScreenPrefixes`.
@@ -555,13 +557,49 @@ public actor RetainzaClient {
     /// Safe to call on every launch: an unchanged token is re-sent at most once
     /// a day. Pass `force: true` to override that.
     public func registerPush(token: String, userId: String? = nil, force: Bool = false) async throws {
+        try await register(token: token, provider: .fcm, apnsEnvironment: nil, userId: userId, force: force)
+    }
+
+    /// Register the raw **APNs** device token, for direct APNs delivery.
+    ///
+    /// Opt-in, and independent of Firebase: use it when the project's APNs
+    /// connection is set to deliver iOS directly. It may be called alongside
+    /// `registerPush` (the FCM token) — the server keeps one token per provider
+    /// for this install and delivers each message through exactly one of them.
+    ///
+    /// - Parameters:
+    ///   - token: The device token as hex (`RetainzaPush.handleAPNsToken`
+    ///     converts the `Data` for you).
+    ///   - environment: `sandbox` for development-signed builds, `production`
+    ///     for TestFlight/App Store. `nil` lets the server use the environment
+    ///     chosen on the APNs connection.
+    ///
+    /// Safe to call on every launch: an unchanged token is re-sent at most once
+    /// a day unless `force` is set.
+    public func registerAPNsToken(
+        _ token: String,
+        environment: APNsEnvironment? = nil,
+        userId: String? = nil,
+        force: Bool = false
+    ) async throws {
+        let hex = token.filter { !$0.isWhitespace && $0 != "<" && $0 != ">" }.lowercased()
+        try await register(token: hex, provider: .apns, apnsEnvironment: environment, userId: userId, force: force)
+    }
+
+    private func register(
+        token: String,
+        provider: PushTokenProvider,
+        apnsEnvironment: APNsEnvironment?,
+        userId: String?,
+        force: Bool
+    ) async throws {
         let uid = try resolveUserId(userId)
-        if !force, await !install.shouldRegister(token) {
+        if !force, await !install.shouldRegister(token, provider: provider) {
             log.debug("registerPush skipped — unchanged token, registered < 24h ago")
             return
         }
         let installId = await install.get()
-        log.debug("registerPush \(token.prefix(12))… [install: \(installId ?? "none")]")
+        log.debug("registerPush \(provider.rawValue) \(token.prefix(8))… [install: \(installId ?? "none")]")
         let context = Attributes.collect()
         // Every field past `platform` is optional server-side, and a nil is
         // omitted from the JSON — so a device that knows nothing sends the same
@@ -577,10 +615,14 @@ public actor RetainzaClient {
             osName: context.string(AutoAttribute.osName),
             osVersion: context.string(AutoAttribute.osVersion),
             tz: context.string(AutoAttribute.timezone),
-            pushPermission: pushPermission?.rawValue
+            pushPermission: pushPermission?.rawValue,
+            // Omitted for FCM, so an FCM registration sends exactly the body
+            // every earlier SDK version sent.
+            provider: provider == .apns ? provider.rawValue : nil,
+            apnsEnvironment: provider == .apns ? apnsEnvironment?.rawValue : nil
         )
         try await request("POST", "/token", body: try JSONEncoder().encode(payload), userId: uid)
-        await install.markRegistered(token)
+        await install.markRegistered(token, provider: provider)
     }
 
     /// Unregister this device from the current user — call on logout.
@@ -768,24 +810,12 @@ public actor RetainzaClient {
         let task = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                do {
-                    let messages = try await self.fetchPendingInApp(userId: userId)
-                    await self.logPublic(.debug, "in-app poll → \(messages.count) message(s)")
-                    for message in messages {
-                        if Task.isCancelled { return }
-                        // One at a time: stop at the first message the renderer
-                        // actually took, so two campaigns never stack on screen.
-                        if await self.deliverInApp(message) { break }
-                    }
-                } catch {
-                    // Transient failures are expected — a poll loop that gave
-                    // up on the first network blip would never recover.
-                    await self.logPublic(.debug, "in-app poll failed: \(error)")
-                }
+                await self.pollInAppOnce(userId: userId)
                 try? await Task.sleep(nanoseconds: UInt64(intervalMs) * 1_000_000)
             }
         }
         pollTask = task
+        pollUserId = userId
 
         return { task.cancel() }
     }
@@ -794,6 +824,24 @@ public actor RetainzaClient {
     public func stopInAppPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    /// One poll: fetch pending messages and hand the first one to the renderer.
+    private func pollInAppOnce(userId: String?) async {
+        do {
+            let messages = try await fetchPendingInApp(userId: userId)
+            log.debug("in-app poll → \(messages.count) message(s)")
+            for message in messages {
+                if Task.isCancelled { return }
+                // One at a time: stop at the first message the renderer
+                // actually took, so two campaigns never stack on screen.
+                if await deliverInApp(message) { break }
+            }
+        } catch {
+            // Transient failures are expected — a poll loop that gave
+            // up on the first network blip would never recover.
+            log.debug("in-app poll failed: \(error)")
+        }
     }
 
     /// Wrap a message with the acks a self-handled renderer must send itself.
@@ -853,6 +901,37 @@ public actor RetainzaClient {
         navigateHandler(route)
     }
 
+    // MARK: - App open
+
+    /// The event "App launch" campaigns listen for.
+    static let appOpenEvent = "app_open"
+
+    /// The app launched or came back to the foreground.
+    ///
+    /// Tracks `app_open` — what an "App launch" campaign fires on — then checks
+    /// for in-app messages straight away, so a launch message is on screen now
+    /// rather than at the next poll. `Retainza.start` calls this for you on
+    /// launch and on every return to the foreground; call it yourself only if
+    /// you build the client without `Retainza.start`.
+    public func appOpen(userId: String? = nil) async {
+        appOpenSent = false
+        await sendAppOpenIfNeeded(userId: userId)
+    }
+
+    /// Send `app_open` once per launch. A launch with no user yet (the app
+    /// signs in after start) is retried when the in-app host mounts.
+    func sendAppOpenIfNeeded(userId: String? = nil) async {
+        guard !appOpenSent else { return }
+        do {
+            try await track(Self.appOpenEvent, userId: userId)
+        } catch {
+            log.debug("app_open not sent yet: \(error)")
+            return
+        }
+        appOpenSent = true
+        if pollTask != nil { await pollInAppOnce(userId: userId ?? pollUserId) }
+    }
+
     // MARK: - Sessions
 
     /// The app entered the foreground.
@@ -873,7 +952,13 @@ public actor RetainzaClient {
         try? await setAttributes(sessionAttributes(state), userId: userId)
         try? await track(
             "session_start",
-            properties: ["session_id": .string(state.id), "session_number": .int(state.count)],
+            // Tells the server this SDK sends `app_open` itself, so it must not
+            // also treat this session start as an app launch.
+            properties: [
+                "session_id": .string(state.id),
+                "session_number": .int(state.count),
+                "sdk_app_open": .bool(true),
+            ],
             userId: userId
         )
     }
@@ -1009,6 +1094,10 @@ private struct TokenBody: Encodable {
     let osVersion: String?
     let tz: String?
     let pushPermission: String?
+    /// `"apns"` for a raw APNs device token; omitted (= FCM) otherwise.
+    let provider: String?
+    /// With `provider: "apns"`: `"sandbox"` or `"production"`, when known.
+    let apnsEnvironment: String?
 }
 
 /// `POST /v1/push/ack`

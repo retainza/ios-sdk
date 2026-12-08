@@ -22,7 +22,7 @@ https://github.com/appunik-retainza/ios-sdk
 or add it to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/appunik-retainza/ios-sdk.git", from: "1.1.0")
+.package(url: "https://github.com/appunik-retainza/ios-sdk.git", from: "1.2.0")
 ```
 
 and add the product `Retainza` to your target.

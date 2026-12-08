@@ -38,7 +38,15 @@ actor InstallId {
     private var loaded = false
 
     private static let key = "engage.install.v1"
+    /// The FCM registration — the key every earlier build used, unchanged.
     private static let pushKey = "engage.push.v1"
+    /// The raw APNs registration (direct APNs). Its own slot, so an app that
+    /// registers both tokens does not re-send each one on every launch.
+    private static let apnsPushKey = "engage.push.apns.v1"
+
+    private static func slot(_ provider: PushTokenProvider) -> String {
+        provider == .apns ? apnsPushKey : pushKey
+    }
 
     init(storage: RetainzaStorage?, now: @escaping @Sendable () -> Int64) {
         self.storage = storage
@@ -69,10 +77,10 @@ actor InstallId {
     /// False for an unchanged token registered less than a day ago. Apps are
     /// told to call `registerPush` on every launch — without this that is a
     /// network write per launch, per user, forever, to say nothing new.
-    func shouldRegister(_ token: String) async -> Bool {
+    func shouldRegister(_ token: String, provider: PushTokenProvider = .fcm) async -> Bool {
         guard let storage else { return true }
         guard
-            let raw = await storage.getItem(Self.pushKey),
+            let raw = await storage.getItem(Self.slot(provider)),
             let data = raw.data(using: .utf8),
             let state = try? JSONDecoder().decode(PushState.self, from: data)
         else { return true }
@@ -81,11 +89,11 @@ actor InstallId {
     }
 
     /// Remember an accepted registration. Failure here only costs a resend.
-    func markRegistered(_ token: String) async {
+    func markRegistered(_ token: String, provider: PushTokenProvider = .fcm) async {
         guard let storage else { return }
         let state = PushState(token: token, at: now())
         guard let data = try? JSONEncoder().encode(state), let raw = String(data: data, encoding: .utf8) else { return }
-        await storage.setItem(Self.pushKey, value: raw)
+        await storage.setItem(Self.slot(provider), value: raw)
     }
 
     /// Forget the cached registration on logout, so the next user's first
@@ -94,6 +102,7 @@ actor InstallId {
     /// Note what this does NOT touch: the install id itself.
     func clearRegistration() async {
         await storage?.removeItem(Self.pushKey)
+        await storage?.removeItem(Self.apnsPushKey)
     }
 
     private struct PushState: Codable {

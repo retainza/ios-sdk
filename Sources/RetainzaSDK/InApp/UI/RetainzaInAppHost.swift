@@ -91,6 +91,9 @@ public struct RetainzaInAppHost<Content: View>: View {
         }
 
         stopPolling = await client.startInAppPolling(intervalMs: intervalMs)
+        // An app that signs in after `Retainza.start` had no user to send the
+        // launch's `app_open` with; send it now that the host is on screen.
+        await client.sendAppOpenIfNeeded()
     }
 
     @ViewBuilder

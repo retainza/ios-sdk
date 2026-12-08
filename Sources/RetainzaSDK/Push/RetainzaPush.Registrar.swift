@@ -13,9 +13,14 @@ import UserNotifications
 /// tokens registered without permission, permission granted without a token,
 /// and acks nobody remembered to send.
 ///
-/// Retainza sends through FCM, so the token it needs is the **FCM** token, not
-/// the APNs one. The SDK stays free of a Firebase dependency; Firebase
-/// Messaging in the app converts one into the other:
+/// Retainza delivers iOS push either through FCM or directly through APNs —
+/// the project's APNs connection decides. For **direct APNs**, register the
+/// raw token with `handleAPNsToken(_:)` from
+/// `didRegisterForRemoteNotificationsWithDeviceToken`; no Firebase needed.
+///
+/// For **FCM**, the token Retainza needs is the FCM token. The SDK stays free
+/// of a Firebase dependency; Firebase Messaging in the app converts one into
+/// the other:
 ///
 /// ```swift
 /// func application(_ app: UIApplication, didFinishLaunchingWithOptions _: ...) -> Bool {
@@ -151,24 +156,60 @@ public enum RetainzaPush {
         try await client()?.registerPush(token: fcmToken, force: force)
     }
 
+    /// Register the raw APNs device token for **direct APNs** delivery — no
+    /// Firebase involved.
+    ///
+    /// Opt-in. Use it when your Retainza project has an Apple Push (APNs)
+    /// connection with iOS delivery set to "Direct APNs":
+    ///
+    /// ```swift
+    /// func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
+    ///     Task { try? await RetainzaPush.handleAPNsToken(token) }
+    /// }
+    /// ```
+    ///
+    /// Apps that also use Firebase may keep calling `handleFCMToken(_:)`: the
+    /// server stores both for this install and sends each message through
+    /// exactly one of them, as the project's iOS delivery setting decides.
+    ///
+    /// - Parameter environment: Defaults to `APNsEnvironment.current`, read
+    ///   from the build's `aps-environment` entitlement. A sandbox token sent
+    ///   to the production host (or the reverse) is rejected by Apple.
+    /// - Returns: The token as hex.
+    @discardableResult
+    public static func handleAPNsToken(
+        _ deviceToken: Data,
+        environment: APNsEnvironment? = APNsEnvironment.current,
+        force: Bool = false
+    ) async throws -> String {
+        let token = apnsHexToken(deviceToken)
+        guard !token.isEmpty else { return token }
+        try await client()?.registerAPNsToken(token, environment: environment, force: force)
+        return token
+    }
+
     /// Formerly registered the raw APNs token. It no longer does.
     ///
-    /// Retainza delivers through FCM, which rejects a raw APNs token as an
-    /// invalid registration token — the server then prunes the device as dead,
-    /// so every registration made this way silently never received a push.
-    /// Hand the APNs token to Firebase (`Messaging.messaging().apnsToken`) and
-    /// register the resulting FCM token with `handleFCMToken(_:)`.
+    /// It sent the raw APNs token as if it were an FCM token, which FCM rejects
+    /// as an invalid registration token — the server then pruned the device as
+    /// dead, so every registration made this way silently never received a
+    /// push. Use `handleAPNsToken(_:)` for direct APNs delivery, or hand the
+    /// token to Firebase (`Messaging.messaging().apnsToken`) and register the
+    /// resulting FCM token with `handleFCMToken(_:)`.
     ///
     /// Kept so existing call sites compile; it logs a warning and returns the
-    /// hex token without sending anything.
-    @available(*, deprecated, message: "Retainza sends via FCM. Set Messaging.messaging().apnsToken and call RetainzaPush.handleFCMToken(_:) from MessagingDelegate.")
+    /// hex token without sending anything. Its behaviour is deliberately
+    /// unchanged — an app that relied on it doing nothing must not start
+    /// registering tokens on an SDK update. For direct APNs delivery call
+    /// `handleAPNsToken(_:)` instead.
+    @available(*, deprecated, message: "For direct APNs delivery call RetainzaPush.handleAPNsToken(_:). For FCM, set Messaging.messaging().apnsToken and call RetainzaPush.handleFCMToken(_:).")
     @discardableResult
     public static func handleDeviceToken(_ deviceToken: Data) async throws -> String {
-        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        let token = apnsHexToken(deviceToken)
         await client()?.logPublic(
             .warn,
-            "handleDeviceToken no longer registers the APNs token — FCM cannot deliver to it. "
-                + "Set Messaging.messaging().apnsToken = deviceToken and call RetainzaPush.handleFCMToken(_:)."
+            "handleDeviceToken registers nothing. For direct APNs delivery call RetainzaPush.handleAPNsToken(_:); "
+                + "for FCM set Messaging.messaging().apnsToken = deviceToken and call RetainzaPush.handleFCMToken(_:)."
         )
         return token
     }

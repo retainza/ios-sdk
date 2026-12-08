@@ -56,11 +56,13 @@ public enum Retainza {
         }
         let client = try RetainzaClient(config: config)
         shared = client
+        AppLifecycle.install(client)
         return client
     }
 
     /// Drop the shared client. Intended for tests.
     public static func tearDown() {
+        AppLifecycle.uninstall()
         shared = nil
     }
 }
