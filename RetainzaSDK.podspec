@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name         = "RetainzaSDK"
-  s.version      = "1.2.0"
+  s.version      = "1.2.1"
   s.summary      = "Retainza — user engagement, push and in-app messaging for iOS."
   s.description  = <<~DESC
     The native iOS client for Retainza. Identify users, track events, register for
@@ -8,12 +8,13 @@ Pod::Spec.new do |s|
     ingest API — no secret key ever ships in an app binary.
   DESC
 
-  s.homepage     = "https://github.com/appunik-retainza/ios-sdk"
+  s.homepage     = "https://developer.retainza.com/ios/"
+  s.documentation_url = "https://developer.retainza.com/ios/"
   s.license      = { :type => "MIT", :file => "LICENSE" }
   s.author       = { "Retainza" => "hello@retainza.com" }
 
   s.source       = {
-    :git => "https://github.com/appunik-retainza/ios-sdk.git",
+    :git => "https://github.com/retainza/ios-sdk.git",
     :tag => s.version.to_s
   }
 

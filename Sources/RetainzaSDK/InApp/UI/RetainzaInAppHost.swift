@@ -15,7 +15,11 @@ import SwiftUI
 ///
 /// It owns the poll loop, the one-at-a-time queue, screen gating and the full
 /// ack lifecycle. The host app supplies nothing except — if it wants gating —
-/// the current screen name.
+/// the current screen name (`RetainzaClient.setCurrentScreen`).
+///
+/// `shown` is acked when the message's view appears, not when it is fetched.
+/// Messages that arrive while one is on screen stay pending on the server and
+/// are shown afterwards, one per poll, oldest first.
 ///
 /// WHY ONE MOUNT POINT AND NOT A MODIFIER PER SCREEN
 /// -------------------------------------------------
@@ -31,6 +35,7 @@ public struct RetainzaInAppHost<Content: View>: View {
     @State private var current: InAppMessage?
     @State private var resolved: ResolvedInApp?
     @State private var stopPolling: (@Sendable () -> Void)?
+    @State private var hostId = UUID()
 
     public init(
         client: RetainzaClient? = nil,
@@ -49,6 +54,9 @@ public struct RetainzaInAppHost<Content: View>: View {
                     presentation(resolved)
                         .zIndex(1)
                         .task(id: current.msgId) {
+                            // The view is on screen: this, not the fetch, is
+                            // what counts as `shown`.
+                            await resolvedClient?.inAppPresented(current.msgId)
                             // Banner auto-dismiss. Cancelled automatically when
                             // the message changes, because `task(id:)` restarts
                             // — so a rapid second message cannot dismiss the
@@ -61,7 +69,14 @@ public struct RetainzaInAppHost<Content: View>: View {
             }
             .animation(.snappy(duration: 0.28), value: current?.msgId)
             .task { await start() }
-            .onDisappear { stopPolling?() }
+            .onDisappear {
+                stopPolling?()
+                // Anything not yet acked stays pending for the next mount.
+                if let client = resolvedClient {
+                    let id = hostId
+                    Task { await client.detachInAppHost(id: id) }
+                }
+            }
     }
 
     private var resolvedClient: RetainzaClient? { client ?? Retainza.shared }
@@ -73,22 +88,29 @@ public struct RetainzaInAppHost<Content: View>: View {
             return
         }
 
-        await client.onInApp { message in
-            Task { @MainActor in
-                // One at a time. A second message arriving while one is on
-                // screen is ignored rather than queued in the view — it stays
-                // pending server-side and the next poll offers it again, which
-                // keeps the "what is pending" answer in exactly one place.
-                guard current == nil else { return }
-                current = message
-                resolved = normalizeInApp(message.content)
-                if let warnings = resolved?.warnings, !warnings.isEmpty {
-                    for warning in warnings {
-                        await client.logPublic(.warn, "in-app \(message.msgId): \(warning)")
+        // The client hands over one message at a time and keeps the rest
+        // pending server-side, so "what is pending" has exactly one answer.
+        await client.attachInAppHost(
+            InAppHostHandle(
+                id: hostId,
+                present: { message in
+                    Task { @MainActor in
+                        current = message
+                        resolved = normalizeInApp(message.content)
+                        if let warnings = resolved?.warnings, !warnings.isEmpty {
+                            for warning in warnings {
+                                await client.logPublic(.warn, "in-app \(message.msgId): \(warning)")
+                            }
+                        }
+                    }
+                },
+                withdraw: { msgId in
+                    Task { @MainActor in
+                        if current?.msgId == msgId { clear() }
                     }
                 }
-            }
-        }
+            )
+        )
 
         stopPolling = await client.startInAppPolling(intervalMs: intervalMs)
         // An app that signs in after `Retainza.start` had no user to send the
@@ -134,8 +156,8 @@ public struct RetainzaInAppHost<Content: View>: View {
         Task {
             // Ack before navigating: the click is what the campaign's
             // conversion rate counts, and navigation may tear this view down
-            // mid-flight.
-            try? await client.ackInApp(msgId: message.msgId, action: .clicked)
+            // mid-flight. False when the message was already finished.
+            guard await client.inAppFinished(message.msgId, action: .clicked) else { return }
 
             // A button with no route dismisses without navigating — which is
             // exactly what the old `secondaryCtaText` meant.
@@ -148,7 +170,7 @@ public struct RetainzaInAppHost<Content: View>: View {
     private func dismiss(_ message: InAppMessage) {
         guard let client = resolvedClient else { return }
         clear()
-        Task { try? await client.ackInApp(msgId: message.msgId, action: .dismissed) }
+        Task { await client.inAppFinished(message.msgId, action: .dismissed) }
     }
 
     private func clear() {

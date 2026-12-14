@@ -57,6 +57,11 @@ public actor RetainzaClient {
     private var navigateHandler: (@Sendable (Route) -> Void)?
 
     private var inAppHandler: (@Sendable (InAppMessage) -> Void)?
+    /// The mounted `RetainzaInAppHost`, which acks `shown` itself when a
+    /// message appears. Takes precedence over `inAppHandler` while attached.
+    private var inAppHost: InAppHostHandle?
+    /// What has been fetched, put on screen and acked. See `InAppQueue`.
+    private var inAppQueue = InAppQueue()
     private var selfHandledHandler: (@Sendable (SelfHandledInApp) -> Void)?
     private var pollTask: Task<Void, Never>?
     private var pollUserId: String?
@@ -255,6 +260,8 @@ public actor RetainzaClient {
         // Session counters describe the PERSON, not the device: leaving them
         // behind would tell the next user they have opened the app 40 times.
         await sessions.reset()
+        // Nothing fetched for the previous user may reach the next one.
+        if let onScreen = inAppQueue.reset() { inAppHost?.withdraw(onScreen.msgId) }
         // The install id is deliberately NOT cleared: it describes the DEVICE,
         // and the device is the same one after a logout.
         log.debug("reset — identity, session and queue cleared")
@@ -709,18 +716,76 @@ public actor RetainzaClient {
     /// message was displayed at a time the user was not even in the app, and
     /// frequency caps read these to decide what to send next.
     public func ackInApp(msgId: String, action: InAppAction, userId: String? = nil) async throws {
-        let uid = try resolveUserId(userId)
-        log.debug("ackInApp \(action.rawValue) \(msgId)")
-        let payload = InAppAckBody(userId: uid, msgId: msgId, action: action.rawValue)
-        try await request("POST", "/inapp/ack", body: try JSONEncoder().encode(payload), userId: uid)
+        // Recorded first, so a poll landing while this is in flight (or after
+        // it failed) never offers the message again.
+        inAppQueue.noteAck(msgId, action)
+        try await postInAppAck(msgId: msgId, action: action, userId: userId)
+    }
+
+    private func postInAppAck(msgId: String, action: InAppAction, userId: String?) async throws {
+        do {
+            let uid = try resolveUserId(userId)
+            log.debug("ackInApp \(action.rawValue) \(msgId)")
+            let payload = InAppAckBody(userId: uid, msgId: msgId, action: action.rawValue)
+            try await request("POST", "/inapp/ack", body: try JSONEncoder().encode(payload), userId: uid)
+        } catch {
+            inAppQueue.acked(msgId, action, ok: false)
+            throw error
+        }
+        inAppQueue.acked(msgId, action, ok: true)
+    }
+
+    /// Send an ack at most once (see `InAppQueue.willAck`), never throwing.
+    private func ackInAppOnce(_ msgId: String, _ action: InAppAction) async {
+        guard inAppQueue.willAck(msgId, action) else { return }
+        do {
+            try await postInAppAck(msgId: msgId, action: action, userId: inAppQueue.owner)
+        } catch {
+            log.warn("in-app \(action.rawValue) ack failed: \(error)")
+        }
     }
 
     /// Register the renderer for incoming in-app messages.
     ///
-    /// `RetainzaInAppHost` calls this for you. Register your own only if you are
-    /// replacing the built-in presentation entirely.
+    /// Only if you are replacing the built-in presentation entirely —
+    /// `RetainzaInAppHost` needs none. The SDK cannot see your screen, so
+    /// `shown` is acked when the message is handed to `handler`; your renderer
+    /// reports `clicked` / `dismissed` with `ackInApp`. One message is handed
+    /// over per poll, oldest first, and never the same one twice.
     public func onInApp(_ handler: @escaping @Sendable (InAppMessage) -> Void) {
         inAppHandler = handler
+        // The most recent registration renders, as before the host had its own.
+        inAppHost = nil
+    }
+
+    // MARK: - In-app host (RetainzaInAppHost)
+
+    /// The host's view of a message's life: it is given one message at a time
+    /// and reports when it appeared and when it was closed.
+    func attachInAppHost(_ host: InAppHostHandle) {
+        inAppHost = host
+    }
+
+    /// The host went away. A message it had not yet put on screen stays pending.
+    func detachInAppHost(id: UUID) {
+        guard inAppHost?.id == id else { return }
+        inAppHost = nil
+        inAppQueue.release()
+    }
+
+    /// The host's message is on screen: ack `shown`, once.
+    func inAppPresented(_ msgId: String) async {
+        guard inAppQueue.current?.msgId == msgId else { return }
+        await ackInAppOnce(msgId, .shown)
+    }
+
+    /// The host's message was clicked or dismissed. False if it was not the
+    /// message on screen (already finished, or withdrawn).
+    @discardableResult
+    func inAppFinished(_ msgId: String, action: InAppAction) async -> Bool {
+        guard inAppQueue.current?.msgId == msgId else { return false }
+        await ackInAppOnce(msgId, action)
+        return true
     }
 
     /// Register a handler for `selfhandled` campaigns.
@@ -759,10 +824,17 @@ public actor RetainzaClient {
     /// and the next poll will offer it again — the case for a blocked screen,
     /// and for a `selfhandled` message with no handler registered. A campaign
     /// must not disappear because the integration is half-done.
+    ///
+    /// A message already on screen, handed over or acked is refused (`false`),
+    /// and so is any message while the built-in host is showing one.
     @discardableResult
     public func deliverInApp(_ message: InAppMessage) async -> Bool {
         guard isAllowedOnCurrentScreen() else {
             log.debug("in-app \(message.msgId) held — screen \(currentScreen ?? "?") is blocked")
+            return false
+        }
+        guard !inAppQueue.isHandled(message.msgId) else {
+            log.debug("in-app \(message.msgId) already handled — not delivered again")
             return false
         }
 
@@ -778,7 +850,21 @@ public actor RetainzaClient {
             }
             // Deliberately NO auto-ack: a message the app chose not to draw was
             // not shown, and `shown` is what the funnel counts as delivered.
+            // Handed over once: the app's mark* calls decide what happens next.
+            inAppQueue.offer(message.msgId)
             selfHandledHandler(makeSelfHandled(message))
+            return true
+        }
+
+        if let inAppHost {
+            // One at a time. The host acks `shown` when the view appears; a
+            // message arriving while one is up stays pending on the server.
+            guard inAppQueue.current == nil else {
+                log.debug("in-app \(message.msgId) waits — another message is on screen")
+                return false
+            }
+            inAppQueue.begin(message)
+            inAppHost.present(message)
             return true
         }
 
@@ -791,7 +877,8 @@ public actor RetainzaClient {
         }
 
         inAppHandler(message)
-        try? await ackInApp(msgId: message.msgId, action: .shown)
+        // A custom renderer cannot tell us when it is visible: hand-off is it.
+        await ackInAppOnce(message.msgId, .shown)
         return true
     }
 
@@ -826,16 +913,35 @@ public actor RetainzaClient {
         pollTask = nil
     }
 
-    /// One poll: fetch pending messages and hand the first one to the renderer.
-    private func pollInAppOnce(userId: String?) async {
+    /// One poll: fetch pending messages and hand the oldest waiting one to the
+    /// renderer. Nothing else is acked: the rest stay pending until their turn.
+    func pollInAppOnce(userId: String?) async {
+        let ticket = inAppQueue.beginFetch()
         do {
-            let messages = try await fetchPendingInApp(userId: userId)
+            let uid = try resolveUserId(userId)
+            let messages = try await fetchPendingInApp(userId: uid)
             log.debug("in-app poll → \(messages.count) message(s)")
-            for message in messages {
+            if Task.isCancelled { return }
+            let result = inAppQueue.sync(owner: uid, messages: messages, ticket: ticket)
+            guard result.applied else { return }
+            if let withdrawn = result.withdrawn { inAppHost?.withdraw(withdrawn.msgId) }
+            // A failed ack leaves its message pending: send it again rather
+            // than show the message a second time.
+            for retry in inAppQueue.retries() {
+                do {
+                    try await postInAppAck(msgId: retry.msgId, action: retry.action, userId: uid)
+                } catch {
+                    log.debug("in-app \(retry.action.rawValue) ack retry failed: \(error)")
+                }
+            }
+
+            // One at a time: stop at the first message the renderer actually
+            // took, so two campaigns never stack on screen.
+            var skipped: Set<String> = []
+            while let next = inAppQueue.next(where: { !skipped.contains($0.msgId) }) {
                 if Task.isCancelled { return }
-                // One at a time: stop at the first message the renderer
-                // actually took, so two campaigns never stack on screen.
-                if await deliverInApp(message) { break }
+                if await deliverInApp(next) { break }
+                skipped.insert(next.msgId)
             }
         } catch {
             // Transient failures are expected — a poll loop that gave
@@ -848,19 +954,20 @@ public actor RetainzaClient {
     private func makeSelfHandled(_ message: InAppMessage) -> SelfHandledInApp {
         SelfHandledInApp(
             message: message,
+            // Each is sent at most once, however often the app calls it.
             markShown: { [weak self] in
-                Task { try? await self?.ackInApp(msgId: message.msgId, action: .shown) }
+                Task { await self?.ackInAppOnce(message.msgId, .shown) }
             },
             markClicked: { [weak self] route in
                 Task {
-                    try? await self?.ackInApp(msgId: message.msgId, action: .clicked)
+                    await self?.ackInAppOnce(message.msgId, .clicked)
                     if let target = route ?? message.route?.asRoute {
                         await self?.resolveRoute(target)
                     }
                 }
             },
             markDismissed: { [weak self] in
-                Task { try? await self?.ackInApp(msgId: message.msgId, action: .dismissed) }
+                Task { await self?.ackInAppOnce(message.msgId, .dismissed) }
             }
         )
     }
@@ -1149,4 +1256,14 @@ extension [String: AttrValue] {
         if case .string(let value) = self[key] { return value }
         return nil
     }
+}
+
+/// What `RetainzaInAppHost` registers with the client. Internal: the host is
+/// the only renderer that reports when a message actually appeared.
+struct InAppHostHandle: Sendable {
+    let id: UUID
+    /// Put this message on screen. Called on the client's actor; hop to main.
+    let present: @Sendable (InAppMessage) -> Void
+    /// Take this message off screen without an ack (logout, user change).
+    let withdraw: @Sendable (String) -> Void
 }

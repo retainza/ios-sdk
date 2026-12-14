@@ -16,13 +16,13 @@ Identify users, track events, receive push and show in-app messages from
 and paste:
 
 ```
-https://github.com/appunik-retainza/ios-sdk
+https://github.com/retainza/ios-sdk
 ```
 
 or add it to `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/appunik-retainza/ios-sdk.git", from: "1.2.0")
+.package(url: "https://github.com/retainza/ios-sdk.git", from: "1.2.0")
 ```
 
 and add the product `Retainza` to your target.
